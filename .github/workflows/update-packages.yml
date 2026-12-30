@@ -1,0 +1,149 @@
+name: Update APT & Arch repositories
+
+on:
+  repository_dispatch:
+    types: [packages-update, apt-update]
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * *"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: packages-pages
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install APT packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev apt-utils gnupg
+
+      - name: Download latest .deb and Linux tarball assets from flagship releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p site/apt/pool/main work/tarballs
+          repos=(
+            "novakr12/fletch"
+            "novakr12/reticle"
+            "novakr12/dropline"
+            "novakr12/diascope"
+            "novakr12/soundscape-desktop"
+          )
+          for repo in "${repos[@]}"; do
+            echo "::group::Fetching release assets from $repo"
+            if [ "$repo" = "novakr12/soundscape-desktop" ]; then
+              desktop_tag="$(gh release list --repo "$repo" --exclude-drafts --exclude-pre-releases --limit 30 --json tagName --jq '[.[] | select(.tagName | startswith("v"))][0].tagName // empty')"
+              native_tag="$(gh release list --repo "$repo" --exclude-drafts --exclude-pre-releases --limit 30 --json tagName --jq '[.[] | select(.tagName | startswith("native-v"))][0].tagName // empty')"
+              for tag in "$desktop_tag" "$native_tag"; do
+                if [ -n "$tag" ]; then
+                  gh release download "$tag" --repo "$repo" --pattern "*.deb" --dir site/apt/pool/main --clobber || true
+                  gh release download "$tag" --repo "$repo" --pattern "*-x86_64-linux.tar.gz" --dir work/tarballs --clobber || true
+                fi
+              done
+            else
+              gh release download --repo "$repo" --pattern "*.deb" --dir site/apt/pool/main --clobber || true
+              gh release download --repo "$repo" --pattern "*-x86_64-linux.tar.gz" --dir work/tarballs --clobber || true
+            fi
+            echo "::endgroup::"
+          done
+          ls -lh site/apt/pool/main/ work/tarballs/
+
+      - name: Build and sign APT repository
+        env:
+          PKG_GPG_PRIVATE_KEY: ${{ secrets.PKG_GPG_PRIVATE_KEY }}
+          PKG_GPG_PASSPHRASE: ${{ secrets.PKG_GPG_PASSPHRASE }}
+        run: |
+          mkdir -p site/apt/dists/stable/main/binary-amd64
+          mkdir -p site/apt/dists/stable/main/binary-arm64
+
+          (
+            cd site/apt
+            dpkg-scanpackages --arch amd64 pool/main > dists/stable/main/binary-amd64/Packages
+            gzip -k -f dists/stable/main/binary-amd64/Packages
+            dpkg-scanpackages --arch arm64 pool/main > dists/stable/main/binary-arm64/Packages
+            gzip -k -f dists/stable/main/binary-arm64/Packages
+
+            apt-ftparchive \
+              -o APT::FTPArchive::Release::Origin="novakr12" \
+              -o APT::FTPArchive::Release::Label="novakr12" \
+              -o APT::FTPArchive::Release::Suite="stable" \
+              -o APT::FTPArchive::Release::Codename="stable" \
+              -o APT::FTPArchive::Release::Architectures="amd64 arm64" \
+              -o APT::FTPArchive::Release::Components="main" \
+              release dists/stable > dists/stable/Release
+          )
+
+          printf '%s\n' "$PKG_GPG_PRIVATE_KEY" | gpg --batch --import
+          key_id="$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')"
+          gpg --armor --export "$key_id" > site/pubkey.gpg
+
+          gpg_args=(--batch --yes --pinentry-mode loopback -u "$key_id")
+          if [ -n "$PKG_GPG_PASSPHRASE" ]; then
+            gpg_args+=(--passphrase "$PKG_GPG_PASSPHRASE")
+          fi
+          gpg "${gpg_args[@]}" -abs -o site/apt/dists/stable/Release.gpg site/apt/dists/stable/Release
+          gpg "${gpg_args[@]}" --clearsign -o site/apt/dists/stable/InRelease site/apt/dists/stable/Release
+
+      - name: Build and sign Arch Linux pacman repository
+        env:
+          PKG_GPG_PRIVATE_KEY: ${{ secrets.PKG_GPG_PRIVATE_KEY }}
+          PKG_GPG_PASSPHRASE: ${{ secrets.PKG_GPG_PASSPHRASE }}
+        run: |
+          mkdir -p site/arch/x86_64
+          docker run --rm \
+            -e PKG_GPG_PRIVATE_KEY \
+            -e PKG_GPG_PASSPHRASE \
+            -v "$PWD:/workspace" \
+            -w /workspace \
+            archlinux:base-devel \
+            bash scripts/build-arch-repo.sh /workspace/work/tarballs /workspace/site/arch/x86_64
+
+      - name: Add landing page
+        run: |
+          cat > site/index.html <<'HTML'
+          <!doctype html>
+          <html lang="en">
+          <meta charset="utf-8">
+          <title>novakr12 Linux Packages</title>
+          <body style="font-family: system-ui, sans-serif; max-width: 48rem; margin: 3rem auto; padding: 0 1rem; line-height: 1.55;">
+            <h1>novakr12 Linux Packages</h1>
+            <p>Signed APT and Arch pacman repositories for <code>fletch</code>, <code>reticle</code>, <code>dropline</code>, <code>diascope</code>, <code>soundscape-desktop</code>, and <code>soundscape-native</code>.</p>
+            <h2>Debian / Ubuntu / Mint / Pop!_OS (APT)</h2>
+            <pre><code>curl -fsSL https://novakr12.github.io/packages/pubkey.gpg | sudo gpg --dearmor -o /usr/share/keyrings/novakr12.gpg
+          echo "deb [signed-by=/usr/share/keyrings/novakr12.gpg] https://novakr12.github.io/packages/apt stable main" | sudo tee /etc/apt/sources.list.d/novakr12.list
+          sudo apt update
+          sudo apt install fletch reticle dropline diascope soundscape-desktop</code></pre>
+            <h2>Arch / CachyOS / EndeavourOS / Manjaro (pacman)</h2>
+            <pre><code>curl -fsSL https://novakr12.github.io/packages/pubkey.gpg | sudo pacman-key --add -
+          sudo pacman-key --lsign-key "$(curl -fsSL https://novakr12.github.io/packages/pubkey.gpg | gpg --show-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')"
+          printf '\n[novakr12]\nServer = https://novakr12.github.io/packages/arch/$arch\n' | sudo tee -a /etc/pacman.conf
+          sudo pacman -Syu fletch reticle dropline diascope soundscape-desktop</code></pre>
+          </body>
+          </html>
+          HTML
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
