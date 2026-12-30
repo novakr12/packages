@@ -2,18 +2,24 @@
 set -euo pipefail
 
 # Build signed Arch Linux packages (.pkg.tar.zst) and a pacman repository from
-# prebuilt Linux release tarballs (*-x86_64-linux.tar.gz).
+# prebuilt Linux release tarballs (*-x86_64-linux.tar.gz), falling back to
+# *_amd64.deb packages when a release does not ship a Linux tarball (such as
+# soundscape-native).
 # Intended to run inside an archlinux:base-devel container.
 #
-# Usage: bash scripts/build-arch-repo.sh <tarballs-dir> <out-dir>
+# Usage: bash scripts/build-arch-repo.sh <tarballs-dir> <out-dir> [debs-dir]
 
-if [ "$#" -ne 2 ]; then
-  echo "Usage: $0 <tarballs-dir> <out-dir>" >&2
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+  echo "Usage: $0 <tarballs-dir> <out-dir> [debs-dir]" >&2
   exit 2
 fi
 
 tarballs_dir="$(cd "$1" && pwd)"
 out_dir="$2"
+debs_dir="${3:-}"
+if [ -n "$debs_dir" ]; then
+  debs_dir="$(cd "$debs_dir" && pwd)"
+fi
 mkdir -p "$out_dir"
 out_dir="$(cd "$out_dir" && pwd)"
 
@@ -88,11 +94,8 @@ pkg_meta() {
 }
 
 shopt -s nullglob
+declare -A built_pkgs=()
 tarballs=("$tarballs_dir"/*-x86_64-linux.tar.gz)
-if [ "${#tarballs[@]}" -eq 0 ]; then
-  echo "No *-x86_64-linux.tar.gz tarballs found in $tarballs_dir" >&2
-  exit 1
-fi
 
 for tarball in "${tarballs[@]}"; do
   base="$(basename "$tarball" -x86_64-linux.tar.gz)"
@@ -139,7 +142,61 @@ EOF
   su - builder -c "cd '$work' && PKGDEST='$work' makepkg -f --noconfirm --nodeps"
   mv "$work"/*.pkg.tar.zst "$out_dir/"
   rm -rf "$work"
+  built_pkgs["$pkg_name"]=1
 done
+
+if [ -n "$debs_dir" ]; then
+  for deb in "$debs_dir"/*_amd64.deb; do
+    base="$(basename "$deb" _amd64.deb)"
+    pkg_name="${base%%_*}"
+    pkg_ver="${base#*_}"
+    pkg_ver="${pkg_ver//-/_}"
+
+    if [ -n "${built_pkgs[$pkg_name]:-}" ]; then
+      continue
+    fi
+    if ! pkg_meta "$pkg_name"; then
+      echo "Skipping unrecognized deb: $deb"
+      continue
+    fi
+
+    work="$(mktemp -d /tmp/archpkg.XXXXXX)"
+    cp "$deb" "$work/"
+    deb_file="$(basename "$deb")"
+
+    cat > "$work/PKGBUILD" <<EOF
+pkgname=${pkg_name}
+pkgver=${pkg_ver}
+pkgrel=1
+pkgdesc='${PKG_DESC}'
+arch=('x86_64')
+url='${PKG_URL}'
+license=('AGPL-3.0-or-later')
+depends=${PKG_DEPENDS}
+optdepends=${PKG_OPTDEPENDS}
+options=('!strip' '!debug')
+source=('${deb_file}')
+noextract=('${deb_file}')
+sha256sums=('SKIP')
+
+package() {
+  local tmp="\$srcdir/deb-extract"
+  mkdir -p "\$tmp"
+  bsdtar -xf "\$srcdir/${deb_file}" -C "\$tmp"
+  bsdtar -xf "\$tmp"/data.tar.* -C "\$pkgdir"
+  if [ -f "\$pkgdir/usr/share/doc/\${pkgname}/copyright" ]; then
+    install -Dm644 "\$pkgdir/usr/share/doc/\${pkgname}/copyright" "\$pkgdir/usr/share/licenses/\${pkgname}/LICENSE"
+  fi
+}
+EOF
+
+    chown -R builder:builder "$work"
+    su - builder -c "cd '$work' && PKGDEST='$work' makepkg -f --noconfirm --nodeps"
+    mv "$work"/*.pkg.tar.zst "$out_dir/"
+    rm -rf "$work"
+    built_pkgs["$pkg_name"]=1
+  done
+fi
 
 pkgs=("$out_dir"/*.pkg.tar.zst)
 if [ "${#pkgs[@]}" -eq 0 ]; then

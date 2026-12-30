@@ -110,7 +110,7 @@ jobs:
             -v "$PWD:/workspace" \
             -w /workspace \
             archlinux:base-devel \
-            bash scripts/build-arch-repo.sh /workspace/work/tarballs /workspace/site/arch/x86_64
+            bash scripts/build-arch-repo.sh /workspace/work/tarballs /workspace/site/arch/x86_64 /workspace/site/apt/pool/main
 
       - name: Add landing page
         run: |
