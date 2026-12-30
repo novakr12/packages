@@ -136,7 +136,8 @@ package() {
 EOF
 
   chown -R builder:builder "$work"
-  su - builder -c "cd '$work' && PKGDEST='$out_dir' makepkg -f --noconfirm --nodeps"
+  su - builder -c "cd '$work' && PKGDEST='$work' makepkg -f --noconfirm --nodeps"
+  mv "$work"/*.pkg.tar.zst "$out_dir/"
   rm -rf "$work"
 done
 
@@ -163,4 +164,5 @@ done
   cp novakr12.files.tar.gz.sig novakr12.files.sig
 )
 
+chmod -R a+rX "$out_dir"
 ls -lh "$out_dir"
